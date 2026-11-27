@@ -7,6 +7,7 @@ import requests
 import urllib3.util.connection as urllib3_cn
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
+from playwright.sync_api import sync_playwright
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
@@ -84,7 +85,12 @@ def send_discord(webhook_url: str, content: str) -> bool:
 def format_gov_intro(intro_text: str) -> str:
     first_sentence = intro_text.split(".")[0]
     if "zł/l" in first_sentence.lower():
-        parts = [p.strip() for p in first_sentence.split(",") if "zł/l" in p.lower()]
+        # Dzielimy po przecinku ZE SPACJĄ, żeby nie rozbijać liczb typu 5,77
+        parts = [
+            p.strip()
+            for p in re.split(r",\s+", first_sentence)
+            if "zł/l" in p.lower()
+        ]
         if parts:
             formatted = [f"• **{p[0].upper() + p[1:]}**" for p in parts if p]
             return "\n".join(formatted)
@@ -156,16 +162,27 @@ def check_gov_prices(session: requests.Session, status: dict, webhook_url: str) 
     return False
 
 
-def check_auchan_prices(session: requests.Session, status: dict, webhook_url: str) -> bool:
+def check_auchan_prices(status: dict, webhook_url: str) -> bool:
     print("🔎 Sprawdzam ceny paliw na Auchan Poznań Swadzim...")
     try:
-        response = session.get(AUCHAN_URL, timeout=15)
-        response.raise_for_status()
-    except requests.exceptions.RequestException as e:
-        print(f"❌ Nie udało się połączyć ze stroną Auchan. Błąd: {e}")
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page(
+                user_agent=(
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/120.0.0.0 Safari/537.36"
+                )
+            )
+            page.goto(AUCHAN_URL, wait_until="domcontentloaded", timeout=30000)
+            page.wait_for_selector("div.fuel-picto", timeout=15000)
+            html = page.content()
+            browser.close()
+    except Exception as e:
+        print(f"❌ Nie udało się pobrać cen ze strony Auchan. Błąd: {e}")
         return False
 
-    soup = BeautifulSoup(response.content, "html.parser")
+    soup = BeautifulSoup(html, "html.parser")
 
     current_prices = {}
     price_date = ""
@@ -193,10 +210,7 @@ def check_auchan_prices(session: requests.Session, status: dict, webhook_url: st
             price_date = date_el.get_text(" ", strip=True).lstrip("*").strip()
 
     if not current_prices:
-        print(
-            "⚠️ Nie znaleziono cen paliw na stronie Auchan "
-            "(strona może wymagać renderowania JS lub zmieniła strukturę)."
-        )
+        print("⚠️ Nie znaleziono cen paliw na stronie Auchan.")
         return False
 
     old_prices = status.get("auchan_prices", {})
@@ -238,7 +252,7 @@ session = create_session()
 status = load_status()
 
 gov_updated = check_gov_prices(session, status, webhook_url)
-auchan_updated = check_auchan_prices(session, status, webhook_url)
+auchan_updated = check_auchan_prices(status, webhook_url)
 
 if gov_updated or auchan_updated:
     save_status(status)
